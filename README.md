@@ -112,7 +112,9 @@ and the older equivalents, exposing the stable SDK names `max_batch_receivers`,
 `supported_durations`, and `energy_presets`. Quotes normalize `amount_sun` / `pay_address`
 to `total_sun` / `payment_address`; conflicting aliases are rejected. Quote and purchase
 requests use `energy_per_receiver`. Purchase always refreshes configuration and the quote
-before signing, even when a preview supplied a cached `config`.
+before signing, even when a preview supplied a cached `config`. The quote must explicitly
+return `can_fulfill: true` and a valid transfer address. A config address cannot replace
+a missing quote payee. Contract-routed payments are not supported.
 
 ```javascript
 import { createEnergyPurchaseClient } from 'justlend-v2-utils';
@@ -145,6 +147,7 @@ order without an access token is returned immediately with its ID. This workflow
 does not automatically poll tokenless responses; current deployments also expose public details
 through `getOrder(id)`. Use public history for subsequent observation. `reconciliationRequired` indicates
 that the returned delivery state is not terminal, not that a new payment is safe.
+A `refunded` order stops polling and must be shown as a refund, not successful delivery.
 It **never broadcasts the payment from the client**. Ambiguous submissions retry only the same
 signed transaction and leave a payment-risk marker that blocks silent creation of another payment.
 Risk storage contains metadata only (`signedTxId`, status, timestamps, and network fingerprint),

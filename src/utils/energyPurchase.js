@@ -31,7 +31,8 @@ export const ENERGY_PURCHASE_TERMINAL_STATES = Object.freeze([
   'partial',
   'failed',
   'expired',
-  'cancelled'
+  'cancelled',
+  'refunded'
 ]);
 
 const PAYMENT_RISK_PREFIX = 'justlend_energy_purchase_risk:';
@@ -146,24 +147,36 @@ function normalizeConfig(value) {
   return config;
 }
 
-function normalizeQuote(value, config) {
-  if (!isRecord(value)) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy quote must be an object.');
+function normalizeQuote(value) {
+  if (!isRecord(value) || typeof value.can_fulfill !== 'boolean') {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Quote must include a boolean can_fulfill.');
+  }
+  if (!value.can_fulfill) {
+    throw new EnergyPurchaseError('POOL_INSUFFICIENT', 'The resource pool cannot fulfill this purchase.');
+  }
+  // This SDK signs native TRX transfers only. The current quote must supply its own payee.
+  if (value.payment_route === 'contract') {
+    throw new EnergyPurchaseError('ORDER_TEMPORARILY_UNAVAILABLE', 'This quote requires an unsupported contract payment.');
+  }
+  if (value.payment_route !== undefined && value.payment_route !== 'transfer') {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Unknown energy payment route.');
+  }
+  const payee = value.pay_address === undefined ? value.payment_address : value.pay_address;
+  if (payee == null || (typeof payee === 'string' && !payee.trim())) {
+    throw new EnergyPurchaseError('ORDER_TEMPORARILY_UNAVAILABLE', 'The quote has no transfer address.');
+  }
   const quote = {
     ...value,
     total_sun: responseAlias(value, 'total_sun', 'amount_sun', item => responseInteger(item, 'amount_sun')),
     total_trx: responseAlias(value, 'total_trx', 'amount_trx', String),
     payment_address: responseAlias(value, 'payment_address', 'pay_address')
   };
-  // Older deployments supplied the payee only in config. A payee supplied by
-  // the quote is authoritative and still must match the user's confirmation.
-  if (quote.payment_address === undefined) quote.payment_address = config.payment_address;
   responseInteger(quote.total_sun, 'amount_sun');
   try {
     validateAddress(quote.payment_address, 'quote payment address');
   } catch (cause) {
     throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy quote has an invalid payment address.', { cause });
   }
-  if (quote.can_fulfill === false) throw new EnergyPurchaseError('POOL_INSUFFICIENT', 'The resource pool cannot fulfill this purchase.');
   return quote;
 }
 
@@ -746,10 +759,13 @@ export function createEnergyPurchaseClient(options = {}) {
       const code = typeof envelope?.code === 'string' && envelope.code.length > 0
         ? envelope.code.toUpperCase()
         : 'HTTP_ERROR';
+      // A named refusal is a business result, not an ambiguous gateway outage.
+      const refused = response.status === 503 &&
+        (code === 'ORDER_TEMPORARILY_UNAVAILABLE' || code === 'ACTIVATION_BUDGET_LOW');
       throw new EnergyPurchaseError(code, envelope?.msg || `Energy purchase API returned HTTP ${response.status}.`, {
         status: response.status,
-        isBusinessError: response.status >= 400 && response.status < 500 && code !== 'HTTP_ERROR',
-        retryable: response.status >= 500
+        isBusinessError: refused || (response.status >= 400 && response.status < 500 && code !== 'HTTP_ERROR'),
+        retryable: response.status >= 500 && !refused
       });
     }
     if (envelope?.code !== '0') {
@@ -773,7 +789,7 @@ export function createEnergyPurchaseClient(options = {}) {
       ...requestOptions,
       body: { receivers: input.receivers, energy_per_receiver: input.energyPerReceiver }
     });
-    return normalizeQuote(result, config);
+    return normalizeQuote(result);
   }
 
   async function getOrder(orderId, requestOptions = {}) {
@@ -1188,8 +1204,9 @@ export function createEnergyPurchaseClient(options = {}) {
     writeRisk(storage, risk);
     signedRequests.delete(replayKey(risk));
     input.onOrderAccepted?.({ orderId, txHash, state: acceptedOrder.state });
-    input.onState?.('delivering');
-    const detail = acceptedOrder.token ? await pollOrder(orderId, {
+    const canPoll = acceptedOrder.token && !ENERGY_PURCHASE_TERMINAL_STATES.includes(acceptedOrder.state);
+    if (canPoll) input.onState?.('delivering');
+    const detail = canPoll ? await pollOrder(orderId, {
       token: acceptedOrder.token,
       signal: input.signal,
       onState: input.onOrderState

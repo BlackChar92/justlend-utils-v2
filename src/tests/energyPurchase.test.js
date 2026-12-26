@@ -21,7 +21,9 @@ const config = () => ({
   payment_address: PAY_ADDRESS,
   activation_fee_sun: 1100000
 });
-const quote = () => ({ total_sun: 2405000, total_trx: '2.405', receiver_count: 1 });
+const quote = () => ({
+  total_sun: 2405000, total_trx: '2.405', receiver_count: 1, payment_address: PAY_ADDRESS, can_fulfill: true
+});
 const accepted = id => ({
   batch: { id: String(id), access_token: 'secret-token', state: 'paid' },
   payment: { tx_hash: TX_ID }
@@ -494,6 +496,47 @@ describe('App master energy API compatibility', () => {
     await expect(client.purchase(purchaseInput(signTransaction, { duration }))).rejects.toMatchObject({ code: 'INVALID_DURATION' });
     expect(signTransaction).not.toHaveBeenCalled();
   });
+  it.each([
+    [{ can_fulfill: undefined }, 'INVALID_RESPONSE'],
+    [{ can_fulfill: 'true' }, 'INVALID_RESPONSE'],
+    [{ can_fulfill: false }, 'POOL_INSUFFICIENT'],
+    [{ payment_route: 'contract', pay_address: null }, 'ORDER_TEMPORARILY_UNAVAILABLE'],
+    [{ payment_route: 'contract' }, 'ORDER_TEMPORARILY_UNAVAILABLE'],
+    [{ payment_route: 'unknown' }, 'INVALID_RESPONSE'],
+    [{ pay_address: undefined }, 'ORDER_TEMPORARILY_UNAVAILABLE'],
+    [{ pay_address: ' ' }, 'ORDER_TEMPORARILY_UNAVAILABLE'],
+    [{ pay_address: null, payment_address: PAY_ADDRESS }, 'ORDER_TEMPORARILY_UNAVAILABLE'],
+  ])('U3 blocks unsupported quotes before signing: %j', async (overrides, code) => {
+    const { client, signTransaction, fetch } = harness({
+      config: { ...appFixture.config, payment_address: PAY_ADDRESS },
+      quote: { ...appFixture.quote, ...overrides }
+    });
+    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code });
+    expect(signTransaction).not.toHaveBeenCalled();
+    expect(fetch.mock.calls.some(([url]) => url.endsWith('/buy'))).toBe(false);
+  });
+
+  it.each(['ORDER_TEMPORARILY_UNAVAILABLE', 'ACTIVATION_BUDGET_LOW', 'HTTP_ERROR'])(
+    'distinguishes a named 503 refusal from a gateway failure: %s', async code => {
+      const { client } = harness({ options: { fetch: async () => response({ code }, 503) } });
+      await expect(client.quote(quoteInput({ config: appFixture.config }))).rejects.toMatchObject({
+        code, isBusinessError: code !== 'HTTP_ERROR', retryable: code === 'HTTP_ERROR'
+      });
+    }
+  );
+
+  it.each(['paid', 'refunded'])('U4 stops at a refund when the initial state is %s', async state => {
+    const { client, signTransaction, fetch } = harness({
+      buy: { ...appFixture.accepted, state },
+      detail: { state: 'refunded' },
+      options: { sleep: async () => { throw new Error('unexpected retry after refund'); } }
+    });
+    const result = await client.purchase(purchaseInput(signTransaction));
+    expect(result).toMatchObject({ state: 'refunded', reconciliationRequired: false });
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith('/orders/7'))).toHaveLength(state === 'paid' ? 1 : 0);
+    expect(signTransaction).toHaveBeenCalledTimes(1);
+  });
+
   it('U3 validates the quote payee and refreshes cached config before purchase', async () => {
     const { client, signTransaction } = harness({ quote: { ...appFixture.quote, pay_address: 'invalid' } });
     await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
