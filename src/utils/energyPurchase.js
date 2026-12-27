@@ -44,6 +44,7 @@ const DETERMINISTIC_PRE_BROADCAST_CODES = new Set([
   'ADDR_OVERFLOW',
   'BAD_REQUEST',
   'CONFIG_INVALID',
+  'DUPLICATE_ORDER',
   'EMPTY_RECEIVERS',
   'INVALID_DURATION',
   'INVALID_RECEIVERS',
@@ -586,12 +587,15 @@ function signedTransactionForWire(signed) {
   };
 }
 
+function isCapacityRefusal(status, code) {
+  return status === 503 && (code === 'ORDER_TEMPORARILY_UNAVAILABLE' || code === 'ACTIVATION_BUDGET_LOW');
+}
+
 function shouldClearSignedRisk(error) {
-  return error instanceof EnergyPurchaseError &&
-    error.isBusinessError &&
-    Number(error.status) >= 400 &&
-    Number(error.status) < 500 &&
-    DETERMINISTIC_PRE_BROADCAST_CODES.has(error.code);
+  if (!(error instanceof EnergyPurchaseError) || !error.isBusinessError) return false;
+  const status = Number(error.status);
+  return isCapacityRefusal(status, error.code) ||
+    (status >= 400 && status < 500 && DETERMINISTIC_PRE_BROADCAST_CODES.has(error.code));
 }
 
 function createAbortSignal(timeoutMs, externalSignal) {
@@ -760,8 +764,7 @@ export function createEnergyPurchaseClient(options = {}) {
         ? envelope.code.toUpperCase()
         : 'HTTP_ERROR';
       // A named refusal is a business result, not an ambiguous gateway outage.
-      const refused = response.status === 503 &&
-        (code === 'ORDER_TEMPORARILY_UNAVAILABLE' || code === 'ACTIVATION_BUDGET_LOW');
+      const refused = isCapacityRefusal(response.status, code);
       throw new EnergyPurchaseError(code, envelope?.msg || `Energy purchase API returned HTTP ${response.status}.`, {
         status: response.status,
         isBusinessError: refused || (response.status >= 400 && response.status < 500 && code !== 'HTTP_ERROR'),
@@ -921,8 +924,13 @@ export function createEnergyPurchaseClient(options = {}) {
         let id;
         try { id = normalizeOrderId(row.order_id); } catch { continue; }
         risk.paymentConfirmed = true;
-        // A history row is one receiver, not the aggregate order delivery state.
+        // A receiver's history row must not replace the aggregate order's terminal state.
+        const prior = risk.recoveredOrder;
+        const state = prior?.state ?? prior?.batch?.state;
         risk.recoveredOrder = recoveredOrderMetadata({ id, tx_id: risk.signedTxId });
+        if (String(prior?.id ?? prior?.batch?.id) === id && ENERGY_PURCHASE_TERMINAL_STATES.includes(state)) {
+          risk.recoveredOrder.state = state;
+        }
         writeRisk(storage, risk);
         signedRequests.delete(replayKey(risk));
         return true;
@@ -1213,6 +1221,20 @@ export function createEnergyPurchaseClient(options = {}) {
     }) : null;
     const state = detail?.state || acceptedOrder.state;
     const reconciliationRequired = !ENERGY_PURCHASE_TERMINAL_STATES.includes(state);
+    if (detail && !reconciliationRequired) {
+      // Some order endpoints omit the requested id. Reject conflicting identities.
+      try {
+        const settled = normalizeOrder({ id: orderId, ...detail }, txId);
+        if (settled.id !== orderId) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Order detail id differs from the accepted order.');
+      } catch (error) {
+        error.paymentRisk = publicRisk(risk);
+        throw error;
+      }
+      const recovered = risk.recoveredOrder;
+      if (recovered.batch) recovered.batch.state = state;
+      if (recovered.id !== undefined || recovered.state !== undefined) recovered.state = state;
+      writeRisk(storage, risk);
+    }
     if (state === 'failed' || state === 'expired') {
       throw new EnergyPurchaseError('DELIVERY_FAILED', 'Payment was accepted but energy delivery failed.', {
         details: { orderId, txHash, state, detail, reconciliationRequired },

@@ -160,7 +160,7 @@ describe('energy purchase client', () => {
       orderId: '7',
       txHash: TX_ID,
       state: 'delivered',
-      paymentRisk: { paymentConfirmed: true, signedTxId: TX_ID }
+      paymentRisk: { paymentConfirmed: true, signedTxId: TX_ID, recoveredOrder: { batch: { id: '7', state: 'delivered' } } }
     });
     expect(submitted).toHaveLength(2);
     expect(submitted[0]).toEqual(submitted[1]);
@@ -317,17 +317,22 @@ describe('energy purchase client', () => {
       .rejects.toMatchObject({ code: 'PAYER_MISMATCH' });
   });
 
-  it('clears risk only for an allowlisted deterministic 4xx', async () => {
+  it.each([
+    [409, 'price_moved'],
+    [409, 'duplicate_order'],
+    [503, 'order_temporarily_unavailable'],
+    [503, 'activation_budget_low']
+  ])('clears risk after a first definitive /buy refusal: %i %s', async (status, code) => {
     const { tronWeb, signTransaction } = signingHarness();
     const storage = memoryStorage();
     const fetch = vi.fn(async url => {
       if (url.endsWith(ENERGY_PURCHASE_PATHS.config)) return envelope(config());
       if (url.endsWith(ENERGY_PURCHASE_PATHS.quote)) return envelope(quote());
-      if (url.endsWith(ENERGY_PURCHASE_PATHS.buy)) return response({ code: 'price_moved', msg: 'changed' }, 409);
+      if (url.endsWith(ENERGY_PURCHASE_PATHS.buy)) return response({ code }, status);
       throw new Error(`unexpected ${url}`);
     });
-    const client = createEnergyPurchaseClient(clientOptions(tronWeb, fetch, storage));
-    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code: 'PRICE_MOVED', isBusinessError: true });
+    const client = createEnergyPurchaseClient({ ...clientOptions(tronWeb, fetch, storage), paymentRetryTimeoutMs: 0 });
+    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code: code.toUpperCase(), isBusinessError: true });
     expect(client.getPaymentRisk(PAYER)).toBeNull();
   });
 
@@ -526,15 +531,29 @@ describe('App master energy API compatibility', () => {
   );
 
   it.each(['paid', 'refunded'])('U4 stops at a refund when the initial state is %s', async state => {
-    const { client, signTransaction, fetch } = harness({
+    const { client, signTransaction, fetch, storage } = harness({
       buy: { ...appFixture.accepted, state },
       detail: { state: 'refunded' },
       options: { sleep: async () => { throw new Error('unexpected retry after refund'); } }
     });
     const result = await client.purchase(purchaseInput(signTransaction));
     expect(result).toMatchObject({ state: 'refunded', reconciliationRequired: false });
+    expect(result.paymentRisk.recoveredOrder).toEqual({ id: 7, state: 'refunded' });
+    const history = { rows: [{ order_id: 7, payment_tx_id: TX_ID, state: 'delivered' }], total: 1 };
+    const restarted = harness({ history }, storage).client;
+    expect(restarted.getPaymentRisk(PAYER).recoveredOrder).toEqual(result.paymentRisk.recoveredOrder);
+    const [reconciled] = await restarted.reconcilePaymentRisks(PAYER);
+    expect(reconciled.recoveredOrder).toEqual({ id: '7', tx_id: TX_ID, state: 'refunded' });
     expect(fetch.mock.calls.filter(([url]) => url.endsWith('/orders/7'))).toHaveLength(state === 'paid' ? 1 : 0);
     expect(signTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ id: 8 }, { tx_id: 'ef'.repeat(32) }])('U4 rejects a refund for a different order or payment: %j', async identity => {
+    const { client, signTransaction } = harness({ detail: { ...identity, state: 'refunded' } });
+    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE', paymentRisk: { paymentConfirmed: true, signedTxId: TX_ID }
+    });
+    expect(client.getPaymentRisk(PAYER).recoveredOrder).toEqual({ id: 7, state: 'paid' });
   });
 
   it('U3 validates the quote payee and refreshes cached config before purchase', async () => {
@@ -648,13 +667,13 @@ describe('App master energy API compatibility', () => {
     expect((await client.reconcilePaymentRisks(PAYER))[0].paymentConfirmed).toBe(false);
     expect((await client.reconcilePaymentRisks(PAYER, { history: { page: 2, size: 20 } }))[0].paymentConfirmed).toBe(true);
   });
-  it('U7 a deterministic rejection after an uncertain attempt cannot erase the earlier payment risk', async () => {
+  it.each([[400, 'TX_EXPIRED'], [503, 'ACTIVATION_BUDGET_LOW']])('U7 %i %s after an uncertain attempt cannot erase the earlier payment risk', async (status, code) => {
     let attempt = 0;
     const { client, signTransaction } = harness({ buy: () => {
       if (++attempt === 1) throw new Error('timeout after acceptance');
-      return response({ code: 'TX_EXPIRED', msg: 'later attempt expired' }, 400);
+      return response({ code }, status);
     } });
-    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code: 'TX_EXPIRED' });
+    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code });
     expect(client.getPaymentRisk(PAYER)).not.toBeNull();
     await expect(client.reconcilePaymentRisks(PAYER, { confirmReplay: true })).resolves.toHaveLength(1);
     await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({ code: 'PAYMENT_RISK_UNRESOLVED' });
