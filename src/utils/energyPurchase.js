@@ -176,10 +176,12 @@ function normalizeQuote(value) {
   }
   const totalSun = responseAlias(value, 'total_sun', 'amount_sun', item => responseInteger(item, 'amount_sun'));
   responseInteger(totalSun, 'amount_sun');
+  const totalTrx = sunToTrxString(totalSun);
   const quote = {
     ...value,
+    ...(value.amount_trx !== undefined ? { amount_trx: totalTrx } : {}),
     total_sun: totalSun,
-    total_trx: sunToTrxString(totalSun),
+    total_trx: totalTrx,
     payment_address: responseAlias(value, 'payment_address', 'pay_address')
   };
   try {
@@ -891,6 +893,8 @@ export function createEnergyPurchaseClient(options = {}) {
         const info = await trx.getUnconfirmedTransactionInfo(txId);
         if (hasTransactionInfo(info, txId)) {
           included = { status: 'included', execution: transactionExecution(info) };
+        } else if (!(isRecord(info) && Object.keys(info).length === 0)) {
+          unavailable = true;
         }
       } catch (error) {
         if (!isTransactionNotFound(error)) unavailable = true;
@@ -905,7 +909,8 @@ export function createEnergyPurchaseClient(options = {}) {
         if (hasTransactionInfo(info, txId)) {
           return { status: 'solidified', execution: transactionExecution(info), solidifiedChecked: true };
         }
-        solidifiedChecked = true;
+        if (isRecord(info) && Object.keys(info).length === 0) solidifiedChecked = true;
+        else unavailable = true;
       } catch (error) {
         if (isTransactionNotFound(error)) solidifiedChecked = true;
         else unavailable = true;
@@ -921,6 +926,9 @@ export function createEnergyPurchaseClient(options = {}) {
         if (normalizeHex(transaction?.txID) === normalizeHex(txId)) {
           const execution = transactionExecution(transaction);
           return { status: execution === 'unknown' ? 'observed' : 'included', execution, solidifiedChecked };
+        }
+        if (transaction != null && !(isRecord(transaction) && Object.keys(transaction).length === 0)) {
+          unavailable = true;
         }
       } catch (error) {
         if (!isTransactionNotFound(error)) unavailable = true;
@@ -950,7 +958,8 @@ export function createEnergyPurchaseClient(options = {}) {
   }
 
   async function isProvenExpiredUnbroadcast(risk, lookup) {
-    if (risk.paymentConfirmed || lookup.status !== 'not_found' || !lookup.solidifiedChecked) return false;
+    if (risk.paymentConfirmed || (risk.chainStatus && risk.chainStatus !== 'unknown')) return false;
+    if (lookup.status !== 'not_found' || !lookup.solidifiedChecked) return false;
     if (!Number.isSafeInteger(risk.txExpiration) || risk.txExpiration <= 0) return false;
     const solidifiedTs = await lookupSolidifiedBlockTimestamp();
     return solidifiedTs !== null && solidifiedTs > risk.txExpiration + EXPIRED_TX_SAFETY_MARGIN_MS;
@@ -1199,11 +1208,12 @@ export function createEnergyPurchaseClient(options = {}) {
           if (error.code === 'TX_ALREADY_CLAIMED') {
             risk.paymentConfirmed = true;
             writeRisk(storage, risk);
-            error.paymentRisk = risk;
+            error.paymentRisk = publicRisk(risk);
           } else if (!paymentMayHaveBeenBroadcast && shouldClearSignedRisk(error)) {
             clearStoredRisk(input.payerAddress, txId);
+          } else {
+            error.paymentRisk = publicRisk(risk);
           }
-          if (paymentMayHaveBeenBroadcast) error.paymentRisk = publicRisk(risk);
           throw error;
         }
         paymentMayHaveBeenBroadcast = true;

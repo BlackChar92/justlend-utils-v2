@@ -603,6 +603,7 @@ describe('App master energy API compatibility', () => {
     const quote = await client.quote({ receivers: [RECEIVER], energyPerReceiver: 65000, duration: '1h' });
     expect(quote.total_sun).toBe(120000000);
     expect(quote.total_trx).toBe('120');
+    expect(quote.amount_trx).toBe('120');
   });
 
   it('accepts IPv6 loopback [::1] when allowInsecureLocalhost is enabled', () => {
@@ -633,7 +634,24 @@ describe('App master energy API compatibility', () => {
     }));
     expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     solidifiedTs = 1000 + 60_001;
+    // Malformed non-empty SolidityNode response must NOT unlock
+    tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: 'rate limit' });
+    expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     expect(await client.reconcilePaymentRisks(PAYER)).toEqual([]);
+  });
+
+  it('attaches public paymentRisk when first-attempt /buy returns a non-deterministic business error', async () => {
+    const storage = memoryStorage();
+    const { client, signTransaction } = harness({
+      buy: () => new Response(JSON.stringify({ code: 'BROADCAST_FAILED', msg: 'ambiguous' }), {
+        status: 409,
+        headers: { 'content-type': 'application/json' }
+      })
+    }, storage);
+    await expect(client.purchase(purchaseInput(signTransaction))).rejects.toMatchObject({
+      code: 'BROADCAST_FAILED',
+      paymentRisk: { signedTxId: TX_ID, paymentConfirmed: false }
+    });
   });
 
   it('U5 exposes public history and preserves totals rather than synthesizing an empty result', async () => {
