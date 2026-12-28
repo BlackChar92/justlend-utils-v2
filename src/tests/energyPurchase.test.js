@@ -635,8 +635,10 @@ describe('App master energy API compatibility', () => {
     }));
     expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     solidifiedTs = 1000 + 60_001;
-    // Malformed non-empty SolidityNode response must NOT unlock
+    // Malformed non-empty SolidityNode response or non-string id with REVERT must NOT unlock
     tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: 'rate limit' });
+    expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ id: 123, receipt: { result: 'REVERT' } });
     expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     // TOCTOU: tx appears on second lookup after solidified timestamp check -> keep locked & confirm
     tronWeb.trx.getTransactionInfo

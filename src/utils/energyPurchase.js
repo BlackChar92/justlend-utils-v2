@@ -279,8 +279,11 @@ function transactionExecution(value) {
 
 function hasTransactionInfo(value, txId) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const responseId = normalizeHex(value.id);
-  return responseId ? responseId === normalizeHex(txId) : Boolean(value.receipt || value.blockNumber !== undefined);
+  if (value.id !== undefined) {
+    const responseId = normalizeHex(value.id);
+    return Boolean(responseId) && responseId === normalizeHex(txId);
+  }
+  return Boolean(value.receipt || value.blockNumber !== undefined);
 }
 
 function isTransactionNotFound(error) {
