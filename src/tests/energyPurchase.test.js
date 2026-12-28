@@ -596,6 +596,46 @@ describe('App master energy API compatibility', () => {
     await expect(client.clearPaymentRisk(PAYER)).rejects.toMatchObject({ code: 'MANUAL_RESOLUTION_REQUIRED' });
   });
 
+  it('U1 derives total_trx strictly from authoritative total_sun even if amount_trx disagrees or formats differently', async () => {
+    const { client } = harness({
+      quote: { amount_sun: 120000000, amount_trx: '1.2', total_trx: '1.200000', pay_address: PAY_ADDRESS, can_fulfill: true }
+    });
+    const quote = await client.quote({ receivers: [RECEIVER], energyPerReceiver: 65000, duration: '1h' });
+    expect(quote.total_sun).toBe(120000000);
+    expect(quote.total_trx).toBe('120');
+  });
+
+  it('accepts IPv6 loopback [::1] when allowInsecureLocalhost is enabled', () => {
+    const client = createEnergyPurchaseClient({
+      baseUrl: 'http://[::1]:8787',
+      allowInsecureLocalhost: true,
+      fetch: vi.fn(),
+      storage: memoryStorage()
+    });
+    expect(client.baseUrl).toBe('http://[::1]:8787');
+  });
+
+  it('U4 tolerates null optional fields (tx_id, state, access_token, batch.id) on accepted orders', async () => {
+    const { client, signTransaction } = harness({
+      buy: { id: 7, tx_id: null, payment_tx_id: null, state: null, access_token: null, batch: { id: null } }
+    });
+    const res = await client.purchase(purchaseInput(signTransaction));
+    expect(res).toMatchObject({ ok: true, orderId: '7', txHash: TX_ID, state: 'pending', paymentRisk: { paymentConfirmed: true } });
+  });
+
+  it('U6 clears an unbroadcast expired risk only when solidified block time exceeds txExpiration + safety margin', async () => {
+    const storage = memoryStorage();
+    storedRisk(storage, { expiresAt: 1000, txExpiration: 1000 });
+    let solidifiedTs = 1000 + 60_000;
+    const { client, tronWeb } = harness({}, storage);
+    tronWeb.trx.getConfirmedCurrentBlock = vi.fn(async () => ({
+      block_header: { raw_data: { timestamp: solidifiedTs } }
+    }));
+    expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    solidifiedTs = 1000 + 60_001;
+    expect(await client.reconcilePaymentRisks(PAYER)).toEqual([]);
+  });
+
   it('U5 exposes public history and preserves totals rather than synthesizing an empty result', async () => {
     const history = { rows: [{ order_id: 7, payment_tx_id: TX_ID, receiver: RECEIVER }], total: 21 };
     const { client, fetch } = harness({ history });

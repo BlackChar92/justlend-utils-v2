@@ -40,6 +40,7 @@ const PAYMENT_LOCK_PREFIX = 'justlend_energy_purchase_lock:';
 const DEFAULT_ORDER_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_PAYMENT_RETRY_MS = 2 * 60 * 1000;
 const DEFAULT_PURCHASE_INTENT_TTL_MS = 30 * 60 * 1000;
+const EXPIRED_TX_SAFETY_MARGIN_MS = 60 * 1000;
 const DETERMINISTIC_PRE_BROADCAST_CODES = new Set([
   'ADDR_OVERFLOW',
   'BAD_REQUEST',
@@ -85,7 +86,7 @@ function normalizeBaseUrl(baseUrl, allowInsecureLocalhost) {
   } catch (cause) {
     throw new EnergyPurchaseError('CONFIG_INVALID', 'Energy purchase API baseUrl must be a valid URL.', { cause });
   }
-  const local = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+  const local = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname);
   if (parsed.protocol !== 'https:' && !(allowInsecureLocalhost === true && local && parsed.protocol === 'http:')) {
     throw new EnergyPurchaseError(
       'CONFIG_INVALID',
@@ -148,6 +149,13 @@ function normalizeConfig(value) {
   return config;
 }
 
+function sunToTrxString(sun) {
+  const value = BigInt(sun);
+  const whole = value / 1_000_000n;
+  const frac = (value % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : whole.toString();
+}
+
 function normalizeQuote(value) {
   if (!isRecord(value) || typeof value.can_fulfill !== 'boolean') {
     throw new EnergyPurchaseError('INVALID_RESPONSE', 'Quote must include a boolean can_fulfill.');
@@ -166,13 +174,14 @@ function normalizeQuote(value) {
   if (payee == null || (typeof payee === 'string' && !payee.trim())) {
     throw new EnergyPurchaseError('ORDER_TEMPORARILY_UNAVAILABLE', 'The quote has no transfer address.');
   }
+  const totalSun = responseAlias(value, 'total_sun', 'amount_sun', item => responseInteger(item, 'amount_sun'));
+  responseInteger(totalSun, 'amount_sun');
   const quote = {
     ...value,
-    total_sun: responseAlias(value, 'total_sun', 'amount_sun', item => responseInteger(item, 'amount_sun')),
-    total_trx: responseAlias(value, 'total_trx', 'amount_trx', String),
+    total_sun: totalSun,
+    total_trx: sunToTrxString(totalSun),
     payment_address: responseAlias(value, 'payment_address', 'pay_address')
   };
-  responseInteger(quote.total_sun, 'amount_sun');
   try {
     validateAddress(quote.payment_address, 'quote payment address');
   } catch (cause) {
@@ -191,14 +200,30 @@ function normalizeOrder(value, signedTxId) {
   if (!isRecord(value)) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy order must be an object.');
   const batch = isRecord(value.batch) ? value.batch : {};
   try {
-    const id = responseAlias({ legacy: batch.id, current: value.id }, 'legacy', 'current', normalizeOrderId);
+    const present = item => (item === null || item === undefined ? undefined : item);
+    const id = responseAlias({ legacy: present(batch.id), current: present(value.id) }, 'legacy', 'current', normalizeOrderId);
     if (id === undefined) throw new Error('missing id');
-    const token = responseAlias({ legacy: batch.access_token, current: value.access_token }, 'legacy', 'current');
-    if (token != null && typeof token !== 'string') throw new Error('invalid token');
-    const topTxId = responseAlias(value, 'payment_tx_id', 'tx_id', normalizeHex);
-    const txId = responseAlias({ legacy: value.payment?.tx_hash, current: topTxId }, 'legacy', 'current', normalizeHex) ?? signedTxId;
+    const token = responseAlias({ legacy: present(batch.access_token), current: present(value.access_token) }, 'legacy', 'current');
+    if (token !== undefined && typeof token !== 'string') throw new Error('invalid token');
+    const normalizeOptionalHex = item => {
+      const hex = normalizeHex(item);
+      if (!hex) throw new Error('invalid tx id');
+      return hex;
+    };
+    const topTxId = responseAlias(
+      { payment_tx_id: present(value.payment_tx_id), tx_id: present(value.tx_id) },
+      'payment_tx_id',
+      'tx_id',
+      normalizeOptionalHex
+    );
+    const txId = responseAlias(
+      { legacy: present(value.payment?.tx_hash), current: topTxId },
+      'legacy',
+      'current',
+      normalizeOptionalHex
+    ) ?? signedTxId;
     if (normalizeHex(txId) !== normalizeHex(signedTxId)) throw new Error('transaction mismatch');
-    const state = responseAlias({ legacy: batch.state, current: value.state }, 'legacy', 'current');
+    const state = responseAlias({ legacy: present(batch.state), current: present(value.state) }, 'legacy', 'current');
     if (state !== undefined && (typeof state !== 'string' || !state.trim())) throw new Error('invalid state');
     return { id, token: token || undefined, txId: signedTxId, state: state || 'pending' };
   } catch {
@@ -397,7 +422,8 @@ function assertRiskRecord(risk, payerAddress) {
     Number.isSafeInteger(risk?.createdAt) &&
     risk.createdAt >= 0 &&
     Number.isSafeInteger(risk?.expiresAt) &&
-    risk.expiresAt >= risk.createdAt;
+    risk.expiresAt >= risk.createdAt &&
+    (risk?.txExpiration === undefined || (Number.isSafeInteger(risk.txExpiration) && risk.txExpiration > 0));
   if (
     !risk ||
     typeof risk !== 'object' ||
@@ -871,15 +897,18 @@ export function createEnergyPurchaseClient(options = {}) {
       }
     }
 
+    let solidifiedChecked = false;
     if (typeof trx?.getTransactionInfo === 'function') {
       attempted += 1;
       try {
         const info = await trx.getTransactionInfo(txId);
         if (hasTransactionInfo(info, txId)) {
-          return { status: 'solidified', execution: transactionExecution(info) };
+          return { status: 'solidified', execution: transactionExecution(info), solidifiedChecked: true };
         }
+        solidifiedChecked = true;
       } catch (error) {
-        if (!isTransactionNotFound(error)) unavailable = true;
+        if (isTransactionNotFound(error)) solidifiedChecked = true;
+        else unavailable = true;
       }
     }
 
@@ -891,14 +920,40 @@ export function createEnergyPurchaseClient(options = {}) {
         const transaction = await trx.getTransaction(txId);
         if (normalizeHex(transaction?.txID) === normalizeHex(txId)) {
           const execution = transactionExecution(transaction);
-          return { status: execution === 'unknown' ? 'observed' : 'included', execution };
+          return { status: execution === 'unknown' ? 'observed' : 'included', execution, solidifiedChecked };
         }
       } catch (error) {
         if (!isTransactionNotFound(error)) unavailable = true;
       }
     }
 
-    return { status: attempted === 0 || unavailable ? 'unavailable' : 'not_found', execution: 'unknown' };
+    return {
+      status: attempted === 0 || unavailable ? 'unavailable' : 'not_found',
+      execution: 'unknown',
+      solidifiedChecked: !unavailable && solidifiedChecked
+    };
+  }
+
+  async function lookupSolidifiedBlockTimestamp() {
+    try {
+      let block = null;
+      if (typeof tronWeb?.trx?.getConfirmedCurrentBlock === 'function') {
+        block = await tronWeb.trx.getConfirmedCurrentBlock();
+      } else if (typeof tronWeb?.solidityNode?.request === 'function') {
+        block = await tronWeb.solidityNode.request('walletsolidity/getnowblock');
+      }
+      const ts = Number(block?.block_header?.raw_data?.timestamp);
+      return Number.isSafeInteger(ts) && ts > 0 ? ts : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function isProvenExpiredUnbroadcast(risk, lookup) {
+    if (risk.paymentConfirmed || lookup.status !== 'not_found' || !lookup.solidifiedChecked) return false;
+    if (!Number.isSafeInteger(risk.txExpiration) || risk.txExpiration <= 0) return false;
+    const solidifiedTs = await lookupSolidifiedBlockTimestamp();
+    return solidifiedTs !== null && solidifiedTs > risk.txExpiration + EXPIRED_TX_SAFETY_MARGIN_MS;
   }
 
   function recordChainLookup(risk, lookup) {
@@ -983,6 +1038,8 @@ export function createEnergyPurchaseClient(options = {}) {
 
       const lookup = await lookupTransaction(risk.signedTxId);
       if (lookup.status === 'solidified' && lookup.execution === 'failed' && !risk.paymentConfirmed) {
+        clearStoredRisk(payerAddress, risk.signedTxId);
+      } else if (await isProvenExpiredUnbroadcast(risk, lookup)) {
         clearStoredRisk(payerAddress, risk.signedTxId);
       } else {
         recordChainLookup(risk, lookup);
@@ -1104,7 +1161,8 @@ export function createEnergyPurchaseClient(options = {}) {
       );
     }
     const signedExpiration = Number(signed.raw_data?.expiration);
-    const signedDeadline = Number.isFinite(signedExpiration) ? signedExpiration : now() + orderTtlMs;
+    const txExpiration = Number.isSafeInteger(signedExpiration) && signedExpiration > 0 ? signedExpiration : undefined;
+    const signedDeadline = txExpiration ?? now() + orderTtlMs;
     const retryDeadline = Math.min(signedDeadline, now() + paymentRetryTimeoutMs);
     const signedRequest = {
       receivers: [...input.receivers],
@@ -1118,7 +1176,8 @@ export function createEnergyPurchaseClient(options = {}) {
       ...intent,
       signedTxId: txId,
       state: 'signed',
-      expiresAt: signedDeadline
+      expiresAt: signedDeadline,
+      ...(txExpiration !== undefined ? { txExpiration } : {})
     };
     rememberSignedRequest(risk, signedRequest);
     writeRisk(storage, risk);

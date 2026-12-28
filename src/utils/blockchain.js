@@ -158,7 +158,13 @@ export const sendRawTransaction = async (signedTransaction) => {
     return await tronObj.tronWeb.trx.sendRawTransaction(signedTransaction);
   } catch {
     // Transport errors can retain the signed request in their metadata.
-    throw new Error("Broadcast request failed");
+    // Preserve only the public txID so callers can verify on-chain status before retrying.
+    const err = new Error("Broadcast request failed");
+    err.code = "BROADCAST_UNKNOWN";
+    if (typeof signedTransaction?.txID === "string" && signedTransaction.txID.trim()) {
+      err.txID = signedTransaction.txID.trim();
+    }
+    throw err;
   }
 };
 
@@ -213,7 +219,11 @@ export const triggerV2 = async (
       const reason = typeof result?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(result.code)
         ? result.code
         : "broadcast rejected by node";
-      throw new Error(`Broadcast failed: ${reason}`);
+      const err = new Error(`Broadcast failed: ${reason}`);
+      if (typeof signedTransaction?.txID === "string" && signedTransaction.txID.trim()) {
+        err.txID = signedTransaction.txID.trim();
+      }
+      throw err;
     }
 
     return result;

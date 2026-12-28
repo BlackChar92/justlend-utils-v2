@@ -187,6 +187,7 @@ describe('broadcast error privacy', () => {
 
     const result = call();
     await expect(result).rejects.toThrow(/^Broadcast request failed$/);
+    await expect(result).rejects.toMatchObject({ code: 'BROADCAST_UNKNOWN', txID: signed.txID });
     await expect(result).rejects.not.toBe(providerError);
     await expect(result).rejects.not.toHaveProperty('config');
     await expect(result).rejects.not.toHaveProperty('response');

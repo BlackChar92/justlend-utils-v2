@@ -29,7 +29,7 @@ export const validateTrustedFullHost = (input, allowUntrusted = false) => {
   } catch {
     throw new Error(`Invalid JUSTLEND_FULLHOST URL: ${input}`);
   }
-  const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
+  const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
     throw new Error('JUSTLEND_FULLHOST must use HTTPS (HTTP is allowed only for loopback)');
   }
