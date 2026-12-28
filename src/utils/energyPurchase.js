@@ -202,7 +202,7 @@ function normalizeOrder(value, signedTxId) {
   if (!isRecord(value)) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy order must be an object.');
   const batch = isRecord(value.batch) ? value.batch : {};
   try {
-    const present = item => (item === null || item === undefined ? undefined : item);
+    const present = item => (item === null || item === undefined || item === '' ? undefined : item);
     const id = responseAlias({ legacy: present(batch.id), current: present(value.id) }, 'legacy', 'current', normalizeOrderId);
     if (id === undefined) throw new Error('missing id');
     const token = responseAlias({ legacy: present(batch.access_token), current: present(value.access_token) }, 'legacy', 'current');
@@ -962,7 +962,12 @@ export function createEnergyPurchaseClient(options = {}) {
     if (lookup.status !== 'not_found' || !lookup.solidifiedChecked) return false;
     if (!Number.isSafeInteger(risk.txExpiration) || risk.txExpiration <= 0) return false;
     const solidifiedTs = await lookupSolidifiedBlockTimestamp();
-    return solidifiedTs !== null && solidifiedTs > risk.txExpiration + EXPIRED_TX_SAFETY_MARGIN_MS;
+    if (solidifiedTs === null || solidifiedTs <= risk.txExpiration + EXPIRED_TX_SAFETY_MARGIN_MS) return false;
+    // Re-check absence AFTER establishing solidified block time > expiration + margin (prevents freeze/TOCTOU).
+    const confirmedAbsent = await lookupTransaction(risk.signedTxId);
+    if (confirmedAbsent.status === 'not_found' && confirmedAbsent.solidifiedChecked === true) return true;
+    recordChainLookup(risk, confirmedAbsent);
+    return false;
   }
 
   function recordChainLookup(risk, lookup) {
@@ -1293,7 +1298,10 @@ export function createEnergyPurchaseClient(options = {}) {
     if (detail && !reconciliationRequired) {
       // Some order endpoints omit the requested id. Reject conflicting identities.
       try {
-        const settled = normalizeOrder({ id: orderId, ...detail }, txId);
+        const settled = normalizeOrder(
+          { ...detail, ...(detail.id == null && detail.batch?.id == null ? { id: orderId } : {}) },
+          txId
+        );
         if (settled.id !== orderId) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Order detail id differs from the accepted order.');
       } catch (error) {
         error.paymentRisk = publicRisk(risk);
@@ -1307,7 +1315,7 @@ export function createEnergyPurchaseClient(options = {}) {
     if (state === 'failed' || state === 'expired') {
       throw new EnergyPurchaseError('DELIVERY_FAILED', 'Payment was accepted but energy delivery failed.', {
         details: { orderId, txHash, state, detail, reconciliationRequired },
-        paymentRisk: risk
+        paymentRisk: publicRisk(risk)
       });
     }
     return { ok: true, orderId, txHash, state, detail, reconciliationRequired, paymentRisk: publicRisk(risk) };

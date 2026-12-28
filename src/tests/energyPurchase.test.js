@@ -616,12 +616,13 @@ describe('App master energy API compatibility', () => {
     expect(client.baseUrl).toBe('http://[::1]:8787');
   });
 
-  it('U4 tolerates null optional fields (tx_id, state, access_token, batch.id) on accepted orders', async () => {
+  it('U4 tolerates null and empty-string optional fields on accepted and polled orders', async () => {
     const { client, signTransaction } = harness({
-      buy: { id: 7, tx_id: null, payment_tx_id: null, state: null, access_token: null, batch: { id: null } }
+      buy: { id: 7, tx_id: null, payment_tx_id: '', state: '', access_token: 'tok', batch: { id: null } },
+      detail: { id: null, state: 'delivered' }
     });
     const res = await client.purchase(purchaseInput(signTransaction));
-    expect(res).toMatchObject({ ok: true, orderId: '7', txHash: TX_ID, state: 'pending', paymentRisk: { paymentConfirmed: true } });
+    expect(res).toMatchObject({ ok: true, orderId: '7', txHash: TX_ID, state: 'delivered', paymentRisk: { paymentConfirmed: true } });
   });
 
   it('U6 clears an unbroadcast expired risk only when solidified block time exceeds txExpiration + safety margin', async () => {
@@ -637,7 +638,21 @@ describe('App master energy API compatibility', () => {
     // Malformed non-empty SolidityNode response must NOT unlock
     tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: 'rate limit' });
     expect(await client.reconcilePaymentRisks(PAYER)).toHaveLength(1);
-    expect(await client.reconcilePaymentRisks(PAYER)).toEqual([]);
+    // TOCTOU: tx appears on second lookup after solidified timestamp check -> keep locked & confirm
+    tronWeb.trx.getTransactionInfo
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ id: TX_ID, blockNumber: 100, receipt: { result: 'SUCCESS' } });
+    const appeared = await client.reconcilePaymentRisks(PAYER);
+    expect(appeared).toHaveLength(1);
+    expect(appeared[0]).toMatchObject({ paymentConfirmed: true, chainStatus: 'solidified' });
+    // Fresh unbroadcast risk unlocks cleanly after expiration + safety margin
+    const storage2 = memoryStorage();
+    storedRisk(storage2, { expiresAt: 1000, txExpiration: 1000 });
+    const h2 = harness({}, storage2);
+    h2.tronWeb.trx.getConfirmedCurrentBlock = vi.fn(async () => ({
+      block_header: { raw_data: { timestamp: 1000 + 60_001 } }
+    }));
+    expect(await h2.client.reconcilePaymentRisks(PAYER)).toEqual([]);
   });
 
   it('attaches public paymentRisk when first-attempt /buy returns a non-deterministic business error', async () => {
